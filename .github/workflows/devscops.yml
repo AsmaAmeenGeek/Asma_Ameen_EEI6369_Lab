@@ -1,0 +1,112 @@
+name: AWS DevSecOps Pipeline
+
+on:
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-secure:
+    name: Build, Scan and Push Student API
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: ./demo
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: student_db
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: testpassword
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d student_db"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      # 1. Checkout source code
+      - name: Checkout Code
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # 2. Set up Java 17
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      # 3. Make Maven Wrapper executable
+      - name: Make Maven Wrapper Executable
+        run: chmod +x ./mvnw
+
+      # 4. Build, test and run SonarCloud analysis
+      - name: SonarCloud Analysis
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_NAME: student_db
+          DB_USERNAME: postgres
+          DB_PASSWORD: testpassword
+          DB_SSL_MODE: disable
+        run: |
+          ./mvnw -B verify org.sonarsource.scanner.maven:sonar-maven-plugin:5.2.0.4988:sonar \
+            -Dsonar.projectKey=AsmaAmeenGeek_Asma_Ameen_EEI6369_Lab \
+            -Dsonar.organization=asmaameengeek \
+            -Dsonar.host.url=https://sonarcloud.io \
+            -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml \
+            -Dsonar.qualitygate.wait=true
+
+      # 5. Build Docker image
+      - name: Build Docker Image
+        run: |
+          docker build -t student-assessment:${{ github.sha }} .
+
+      # 6. Scan Docker image for critical vulnerabilities
+      - name: Trivy Security Scan
+        uses: aquasecurity/trivy-action@0.35.0
+        with:
+          image-ref: student-assessment:${{ github.sha }}
+          format: table
+          exit-code: '1'
+          severity: CRITICAL
+
+      # 7. Configure AWS credentials
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # 8. Login to Amazon ECR
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # 9. Push Docker image to Amazon ECR
+      - name: Push Docker Image to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: student-assessment
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker tag student-assessment:${IMAGE_TAG} ${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}
+          docker push ${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}
+
+          docker tag student-assessment:${IMAGE_TAG} ${ECR_REGISTRY}/${ECR_REPOSITORY}:latest
+          docker push ${ECR_REGISTRY}/${ECR_REPOSITORY}:latest
